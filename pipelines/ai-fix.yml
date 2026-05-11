@@ -1,0 +1,153 @@
+trigger: none
+
+parameters:
+  - name: armServiceConnection
+    displayName: ARM Service Connection
+    type: string
+    default: sc-dotnetapp-wif
+
+  - name: genericServiceConnection
+    displayName: Generic Service Connection (OpenAI)
+    type: string
+    default: sc-dotnetapp-openai
+
+  - name: modelDeploymentName
+    displayName: Model Deployment Name
+    type: string
+    default: gpt-4o
+
+  - name: azdoOrgName
+    displayName: Azure DevOps Organization Name
+    type: string
+    default: your-organization
+
+  - name: appInsightsName
+    displayName: Application Insights Resource Name
+    type: string
+    default: ai-dotnetapp
+
+  - name: resourceGroupName
+    displayName: Resource Group Name
+    type: string
+    default: rg-dotnetapp
+
+pool:
+  vmImage: ubuntu-latest
+
+steps:
+  - checkout: self
+    fetchDepth: 0
+    persistCredentials: true
+
+  # Phase 1: Get tokens and fetch error data
+
+  - task: AzureCLI@2
+    name: getAzdoToken
+    displayName: Get AzDO Access Token (OIDC)
+    inputs:
+      azureSubscription: ${{ parameters.armServiceConnection }}
+      scriptType: bash
+      addSpnToEnvironment: true
+      scriptLocation: inlineScript
+      inlineScript: |
+        az login --service-principal \
+          -u "$servicePrincipalId" -t "$tenantId" \
+          --federated-token "$idToken" --allow-no-subscriptions
+
+        ADO_TOKEN=$(az account get-access-token \
+          --resource 499b84ac-1321-427f-aa17-267ca6975798 \
+          --query accessToken -o tsv)
+
+        echo "##vso[task.setvariable variable=adoMcpToken;issecret=true]${ADO_TOKEN}"
+        echo "AzDO token acquired"
+
+  - task: AzureCLI@2
+    name: queryErrors
+    displayName: Query App Insights for recent exceptions
+    inputs:
+      azureSubscription: ${{ parameters.armServiceConnection }}
+      scriptType: bash
+      scriptLocation: inlineScript
+      inlineScript: |
+        az monitor app-insights query \
+          --app "${{ parameters.appInsightsName }}" \
+          --resource-group "${{ parameters.resourceGroupName }}" \
+          --analytics-query "exceptions | where timestamp > ago(30m) | project timestamp, type, outerMessage, innermostMessage, assembly | order by timestamp desc | take 20" \
+          --output json > /tmp/error-logs.json
+
+        echo "Error logs fetched:"
+        python3 -c "import json,pathlib; data=json.loads(pathlib.Path('/tmp/error-logs.json').read_text()); rows=data.get('tables',[{}])[0].get('rows',[]); print(f'Found {len(rows)} exception(s) in App Insights'); [print(r) for r in rows[:3]]"
+
+  # Phase 1 AI: Analyze errors and generate fix
+
+  - script: |
+      python3 scripts/assemble-ai-fix-prompt.py
+    displayName: Assemble AI analysis prompt
+    env:
+      REPOSITORY_NAME: $(Build.Repository.Name)
+      BUILD_ID: $(Build.BuildId)
+      PROJECT_NAME: $(System.TeamProject)
+
+  - task: AIAgentInference@1
+    name: aiAnalysis
+    displayName: AI Agent - Analyze errors and generate fix (JSON)
+    inputs:
+      connectedServiceName: ${{ parameters.genericServiceConnection }}
+      model: ${{ parameters.modelDeploymentName }}
+      promptFile: /tmp/ai-fix-assembled.txt
+      systemPrompt: |
+        You are a .NET application diagnostics expert. Analyze the error logs and source code to identify the root cause. Output ONLY a JSON object wrapped in ```json code blocks with the exact structure shown in the prompt. No other text.
+      maxToolRounds: "1"
+      temperature: "0.2"
+
+  # Phase 2: Apply fix and create PR
+
+  - script: |
+      python3 scripts/apply-ai-fix.py
+    displayName: Apply AI fix - create branch, commit, push
+    env:
+      RESPONSE_FILE: $(aiAnalysis.responseFile)
+      BUILD_BUILDID: $(Build.BuildId)
+
+  - script: |
+      python3 scripts/assemble-pr-creation-prompt.py
+    displayName: Assemble PR creation prompt
+    env:
+      BRANCH_NAME: $(fixBranchName)
+      ROOT_CAUSE: $(rootCause)
+      REPOSITORY_NAME: $(Build.Repository.Name)
+      REPOSITORY_ID: $(Build.Repository.ID)
+      BUILD_ID: $(Build.BuildId)
+      PROJECT_NAME: $(System.TeamProject)
+
+  - task: AIAgentInference@1
+    name: aiFix
+    displayName: AI Agent - Create PR and work item via MCP
+    inputs:
+      connectedServiceName: ${{ parameters.genericServiceConnection }}
+      model: ${{ parameters.modelDeploymentName }}
+      promptFile: /tmp/ai-fix-pr-assembled.txt
+      systemPrompt: |
+        You are an autonomous CI operations agent. Execute ALL steps in the prompt in order without asking for permission or confirmation.
+      mcpServers: |
+        - name: azdo
+          transport: stdio
+          command: npx
+          args: ["-y", "@azure-devops/mcp", "${{ parameters.azdoOrgName }}", "--authentication", "envvar", "-d", "repositories", "work-items"]
+          allowedTools:
+            - repo_create_pull_request
+            - wit_create_work_item
+            - wit_link_work_item_to_pull_request
+          env:
+            ADO_MCP_AUTH_TOKEN: $(System.AccessToken)
+      maxToolRounds: "15"
+      temperature: "0.2"
+
+  - script: |
+      echo "=== AI Fix Pipeline Complete ==="
+      printf '%s\n' "$AI_FIX_RESPONSE"
+      echo "MCP tool calls: $AI_FIX_TOOL_CALLS"
+    displayName: Display result
+    env:
+      AI_FIX_RESPONSE: $(aiFix.response)
+      AI_FIX_TOOL_CALLS: $(aiFix.toolCallCount)

@@ -1,0 +1,280 @@
+trigger: none
+
+parameters:
+  - name: armServiceConnection
+    displayName: ARM Service Connection
+    type: string
+    default: sc-dotnetapp-wif
+
+  - name: backendResourceGroupName
+    displayName: Backend Storage Resource Group
+    type: string
+    default: rg-dotnetapp-tfstate
+
+  - name: backendStorageAccountName
+    displayName: Backend Storage Account Name
+    type: string
+    default: stdotnetapptfstate
+
+  - name: backendContainerName
+    displayName: Backend Storage Container
+    type: string
+    default: tfstate
+
+  - name: backendKey
+    displayName: Backend State File Key
+    type: string
+    default: dotnetapp.tfstate
+
+  - name: resourceGroupName
+    displayName: Resource Group Name
+    type: string
+    default: rg-dotnetapp
+
+  - name: acrName
+    displayName: Azure Container Registry Name
+    type: string
+    default: ""
+
+  - name: azdoOrgUrl
+    displayName: Azure DevOps Org URL
+    type: string
+    default: https://dev.azure.com/your-organization
+
+  - name: azdoProject
+    displayName: Azure DevOps Project
+    type: string
+    default: dotnet-app
+
+  - name: aiFixPipelineId
+    displayName: AI-Fix Pipeline ID
+    type: number
+    default: 19
+
+pool:
+  vmImage: ubuntu-latest
+
+steps:
+  - checkout: self
+
+  - script: |
+      TERRAFORM_VERSION="1.10.5"
+      curl -fsSL "https://releases.hashicorp.com/terraform/${TERRAFORM_VERSION}/terraform_${TERRAFORM_VERSION}_linux_amd64.zip" -o /tmp/terraform.zip
+      unzip -o /tmp/terraform.zip -d /usr/local/bin/
+      terraform version
+    displayName: Install Terraform
+
+  - task: AzureCLI@2
+    displayName: Register required resource providers
+    inputs:
+      azureSubscription: ${{ parameters.armServiceConnection }}
+      scriptType: bash
+      scriptLocation: inlineScript
+      inlineScript: |
+        for NS in Microsoft.App Microsoft.ContainerRegistry Microsoft.Logic Microsoft.Insights Microsoft.OperationalInsights; do
+          STATE=$(az provider show --namespace "$NS" --query registrationState -o tsv 2>/dev/null || echo "NotFound")
+          if [[ "$STATE" != "Registered" ]]; then
+            echo "Registering $NS (currently: $STATE)..."
+            az provider register --namespace "$NS" --wait
+          else
+            echo "$NS already registered"
+          fi
+        done
+
+  - task: AzureCLI@2
+    displayName: Terraform Init
+    inputs:
+      azureSubscription: ${{ parameters.armServiceConnection }}
+      scriptType: bash
+      addSpnToEnvironment: true
+      scriptLocation: inlineScript
+      inlineScript: |
+        export ARM_CLIENT_ID="$servicePrincipalId"
+        export ARM_TENANT_ID="$tenantId"
+        export ARM_SUBSCRIPTION_ID="$(az account show --query id -o tsv)"
+        export ARM_USE_OIDC=true
+        export ARM_OIDC_TOKEN="$idToken"
+
+        terraform -chdir=terraform init \
+          -backend-config="resource_group_name=${{ parameters.backendResourceGroupName }}" \
+          -backend-config="storage_account_name=${{ parameters.backendStorageAccountName }}" \
+          -backend-config="container_name=${{ parameters.backendContainerName }}" \
+          -backend-config="key=${{ parameters.backendKey }}" \
+          -backend-config="use_oidc=true" \
+          -backend-config="client_id=$servicePrincipalId" \
+          -backend-config="tenant_id=$tenantId" \
+          -backend-config="subscription_id=$(az account show --query id -o tsv)"
+
+  - task: AzureCLI@2
+    displayName: Terraform Plan
+    inputs:
+      azureSubscription: ${{ parameters.armServiceConnection }}
+      scriptType: bash
+      addSpnToEnvironment: true
+      scriptLocation: inlineScript
+      inlineScript: |
+        export ARM_CLIENT_ID="$servicePrincipalId"
+        export ARM_TENANT_ID="$tenantId"
+        export ARM_SUBSCRIPTION_ID="$(az account show --query id -o tsv)"
+        export ARM_USE_OIDC=true
+        export ARM_OIDC_TOKEN="$idToken"
+
+        terraform -chdir=terraform plan \
+          -var="resource_group_name=${{ parameters.resourceGroupName }}" \
+          -var="acr_name=${{ parameters.acrName }}" \
+          -var="azdo_org_url=${{ parameters.azdoOrgUrl }}" \
+          -var="azdo_project=${{ parameters.azdoProject }}" \
+          -var="ai_fix_pipeline_id=${{ parameters.aiFixPipelineId }}" \
+          -var="azdo_pat=$(AZDO_PAT)" \
+          -out=tfplan
+
+  - task: AzureCLI@2
+    displayName: Terraform Apply
+    inputs:
+      azureSubscription: ${{ parameters.armServiceConnection }}
+      scriptType: bash
+      addSpnToEnvironment: true
+      scriptLocation: inlineScript
+      inlineScript: |
+        export ARM_CLIENT_ID="$servicePrincipalId"
+        export ARM_TENANT_ID="$tenantId"
+        export ARM_SUBSCRIPTION_ID="$(az account show --query id -o tsv)"
+        export ARM_USE_OIDC=true
+        export ARM_OIDC_TOKEN="$idToken"
+
+        terraform -chdir=terraform apply -auto-approve tfplan
+
+        echo "=== Terraform Outputs ==="
+        terraform -chdir=terraform output -json
+
+  - task: AzureCLI@2
+    displayName: Wire up Monitor Alert and Action Group
+    inputs:
+      azureSubscription: ${{ parameters.armServiceConnection }}
+      scriptType: bash
+      scriptLocation: inlineScript
+      inlineScript: |
+        set -euo pipefail
+
+        RG="${{ parameters.resourceGroupName }}"
+        SUBSCRIPTION_ID=$(az account show --query id -o tsv)
+        LOCATION=$(az group show --name "$RG" --query location -o tsv)
+
+        # Get Logic App resource ID
+        LOGIC_APP_ID=$(az resource show \
+          --resource-group "$RG" \
+          --name "logic-dotnetapp-alert-trigger" \
+          --resource-type "Microsoft.Logic/workflows" \
+          --query id -o tsv)
+
+        # Get Logic App HTTP trigger callback URL via REST API (no extension needed)
+        CALLBACK_URL=$(az rest \
+          --method POST \
+          --url "https://management.azure.com/subscriptions/${SUBSCRIPTION_ID}/resourceGroups/${RG}/providers/Microsoft.Logic/workflows/logic-dotnetapp-alert-trigger/triggers/When-alert-fires/listCallbackUrl?api-version=2016-06-01" \
+          --query value -o tsv)
+        echo "Logic App callback URL obtained"
+
+        # Get Log Analytics workspace resource ID
+        LAW_ID=$(az monitor log-analytics workspace show \
+          --resource-group "$RG" \
+          --workspace-name "law-dotnetapp" \
+          --query id -o tsv)
+
+        # Create/update Action Group via REST (supports logic app receivers)
+        AG_BODY=$(jq -n \
+          --arg logicAppId "$LOGIC_APP_ID" \
+          --arg callbackUrl "$CALLBACK_URL" \
+          --arg location "global" \
+          '{
+            location: $location,
+            properties: {
+              groupShortName: "dotnetapp",
+              enabled: true,
+              logicAppReceivers: [{
+                name: "trigger-ai-fix",
+                resourceId: $logicAppId,
+                callbackUrl: $callbackUrl,
+                useCommonAlertSchema: true
+              }]
+            }
+          }')
+
+        az rest \
+          --method PUT \
+          --url "https://management.azure.com/subscriptions/${SUBSCRIPTION_ID}/resourceGroups/${RG}/providers/Microsoft.Insights/actionGroups/ag-dotnetapp-errors?api-version=2023-01-01" \
+          --body "$AG_BODY" \
+          --output none
+        echo "Action Group created/updated"
+
+        # Get action group resource ID for the alert rule
+        AG_ID=$(az rest \
+          --method GET \
+          --url "https://management.azure.com/subscriptions/${SUBSCRIPTION_ID}/resourceGroups/${RG}/providers/Microsoft.Insights/actionGroups/ag-dotnetapp-errors?api-version=2023-01-01" \
+          --query id -o tsv)
+
+        # Create/update Scheduled Query Alert (fires when AppExceptions > 0 in 5 min window)
+        ALERT_BODY=$(jq -n \
+          --arg location "$LOCATION" \
+          --arg lawId "$LAW_ID" \
+          --arg agId "$AG_ID" \
+          '{
+            location: $location,
+            properties: {
+              description: "Fires when any .NET exceptions are logged to App Insights",
+              severity: 2,
+              enabled: true,
+              evaluationFrequency: "PT5M",
+              windowSize: "PT5M",
+              scopes: [$lawId],
+              criteria: {
+                allOf: [{
+                  query: "AppExceptions | where TimeGenerated > ago(5m)",
+                  timeAggregation: "Count",
+                  operator: "GreaterThan",
+                  threshold: 0,
+                  failingPeriods: {
+                    numberOfEvaluationPeriods: 1,
+                    minFailingPeriodsToAlert: 1
+                  }
+                }]
+              },
+              actions: {
+                actionGroups: [$agId]
+              }
+            }
+          }')
+
+        az rest \
+          --method PUT \
+          --url "https://management.azure.com/subscriptions/${SUBSCRIPTION_ID}/resourceGroups/${RG}/providers/Microsoft.Insights/scheduledQueryRules/alert-dotnetapp-exceptions?api-version=2023-03-15-preview" \
+          --body "$ALERT_BODY" \
+          --output none
+        echo "Alert Rule created/updated: fires on AppExceptions > 0 in 5-min window"
+
+  - task: AzureCLI@2
+    displayName: Display infrastructure summary
+    inputs:
+      azureSubscription: ${{ parameters.armServiceConnection }}
+      scriptType: bash
+      scriptLocation: inlineScript
+      inlineScript: |
+        RG="${{ parameters.resourceGroupName }}"
+
+        echo "=== dotnet-app Infrastructure Summary ==="
+        echo ""
+
+        ACR_NAME=$(az acr show --resource-group "$RG" --name "${{ parameters.acrName }}" --query loginServer -o tsv 2>/dev/null || echo "n/a")
+        echo "ACR:           $ACR_NAME"
+
+        FQDN=$(az containerapp show --resource-group "$RG" --name ca-dotnetapp --query properties.latestRevisionFqdn -o tsv 2>/dev/null || echo "n/a")
+        echo "App URL:       https://${FQDN}/api/data"
+        echo "Health:        https://${FQDN}/health"
+
+        AI_NAME=$(az monitor app-insights component show --resource-group "$RG" --app ai-dotnetapp --query name -o tsv 2>/dev/null || echo "n/a")
+        echo "App Insights:  $AI_NAME"
+
+        echo ""
+        echo "Next steps:"
+        echo "  1. Run CI pipeline (set acrName=${{ parameters.acrName }})"
+        echo "  2. Run CD pipeline (set acrName=${{ parameters.acrName }}, containerAppName=ca-dotnetapp)"
+        echo "  3. Verify: curl https://${FQDN}/api/data"

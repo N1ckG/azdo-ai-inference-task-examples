@@ -1,0 +1,37 @@
+trigger: none
+
+parameters:
+  - name: armServiceConnection
+    displayName: ARM Service Connection
+    type: string
+    default: sc-dotnetapp-wif
+
+  - name: acrName
+    displayName: Azure Container Registry Name
+    type: string
+    default: acrdotnetappdd29069d
+
+pool:
+  vmImage: ubuntu-latest
+
+steps:
+  - checkout: self
+
+  - script: |
+      python3 scripts/inject-bug.py
+    displayName: Inject null-return bug into DataService.cs
+
+  - task: AzureCLI@2
+    displayName: Build and push broken image to ACR
+    inputs:
+      azureSubscription: ${{ parameters.armServiceConnection }}
+      scriptType: bash
+      scriptLocation: inlineScript
+      inlineScript: |
+        az acr build \
+          --registry "${{ parameters.acrName }}" \
+          --image dotnetapp:broken \
+          --file src/DotnetApp/Dockerfile \
+          src/DotnetApp/
+
+        echo "Broken image pushed: ${{ parameters.acrName }}.azurecr.io/dotnetapp:broken"

@@ -1,0 +1,51 @@
+trigger: none
+
+resources:
+  pipelines:
+    - pipeline: ci
+      source: CI
+      trigger: true
+
+parameters:
+  - name: armServiceConnection
+    displayName: ARM Service Connection
+    type: string
+    default: sc-dotnetapp-wif
+
+  - name: containerAppName
+    displayName: Container App Name
+    type: string
+    default: ca-dotnetapp
+
+  - name: resourceGroupName
+    displayName: Resource Group Name
+    type: string
+    default: rg-dotnetapp
+
+  - name: acrName
+    displayName: Azure Container Registry Name
+    type: string
+    default: acrdotnetappdd29069d
+
+pool:
+  vmImage: ubuntu-latest
+
+steps:
+  - task: AzureCLI@2
+    displayName: Deploy latest image to Container App
+    inputs:
+      azureSubscription: ${{ parameters.armServiceConnection }}
+      scriptType: bash
+      scriptLocation: inlineScript
+      inlineScript: |
+        az containerapp update \
+          --name "${{ parameters.containerAppName }}" \
+          --resource-group "${{ parameters.resourceGroupName }}" \
+          --image "${{ parameters.acrName }}.azurecr.io/dotnetapp:latest"
+
+        FQDN=$(az containerapp show \
+          --name "${{ parameters.containerAppName }}" \
+          --resource-group "${{ parameters.resourceGroupName }}" \
+          --query properties.configuration.ingress.fqdn -o tsv)
+
+        echo "Deployed: https://${FQDN}/api/data"

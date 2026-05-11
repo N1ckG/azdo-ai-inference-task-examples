@@ -1,0 +1,14 @@
+.env
+.DS_Store
+
+terraform/.terraform/
+terraform/.terraform.lock.hcl
+terraform/terraform.auto.tfvars
+terraform/*.tfstate
+terraform/*.tfstate.*
+terraform/tfplan
+
+**/bin/
+**/obj/
+*.user
+*.suo

@@ -1,0 +1,34 @@
+trigger: none
+
+parameters:
+  - name: armServiceConnection
+    displayName: ARM Service Connection
+    type: string
+    default: sc-dotnetapp-wif
+
+  - name: acrName
+    displayName: Azure Container Registry Name
+    type: string
+    default: acrdotnetappdd29069d
+
+pool:
+  vmImage: ubuntu-latest
+
+steps:
+  - checkout: self
+
+  - task: AzureCLI@2
+    displayName: Build and push image to ACR
+    inputs:
+      azureSubscription: ${{ parameters.armServiceConnection }}
+      scriptType: bash
+      scriptLocation: inlineScript
+      inlineScript: |
+        az acr build \
+          --registry "${{ parameters.acrName }}" \
+          --image dotnetapp:$(Build.BuildId) \
+          --image dotnetapp:latest \
+          --file src/DotnetApp/Dockerfile \
+          src/DotnetApp/
+
+        echo "Image pushed: ${{ parameters.acrName }}.azurecr.io/dotnetapp:latest"

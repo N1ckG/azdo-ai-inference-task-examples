@@ -1,0 +1,121 @@
+trigger: none
+
+parameters:
+  - name: armServiceConnection
+    displayName: ARM Service Connection
+    type: string
+    default: sc-dotnetapp-wif
+
+  - name: genericServiceConnection
+    displayName: Generic Service Connection (OpenAI)
+    type: string
+    default: sc-dotnetapp-openai
+
+  - name: modelDeploymentName
+    displayName: Model Deployment Name
+    type: string
+    default: gpt-4.1
+
+  - name: azdoOrgName
+    displayName: Azure DevOps Organization Name
+    type: string
+    default: your-organization
+
+pool:
+  vmImage: ubuntu-latest
+
+steps:
+  - checkout: self
+    fetchDepth: 0
+    persistCredentials: true
+
+  - script: |
+      python3 scripts/fetch-workflow-context.py
+    displayName: Gather workflow context
+    env:
+      AZDO_ORG_NAME: ${{ parameters.azdoOrgName }}
+      PROJECT_NAME: $(System.TeamProject)
+
+  - script: |
+      python3 scripts/assemble-optimizer-prompt.py
+    displayName: Assemble optimizer prompt
+    env:
+      REPOSITORY_NAME: $(Build.Repository.Name)
+      PROJECT_NAME: $(System.TeamProject)
+      BUILD_ID: $(Build.BuildId)
+
+  - task: AIAgentInference@1
+    name: aiOptimize
+    displayName: AI Agent - Analyze workflows and propose optimizations
+    inputs:
+      connectedServiceName: ${{ parameters.genericServiceConnection }}
+      model: ${{ parameters.modelDeploymentName }}
+      promptFile: /tmp/optimizer-assembled.txt
+      systemPrompt: |
+        You are a DevOps consultant specializing in replacing over-engineered AI workflows with purpose-built deterministic tools. Use the available MCP tools to fetch recent pipeline logs as evidence for your findings. Output ONLY a JSON object wrapped in ```json code blocks with the exact structure shown in the prompt. No other text.
+      mcpServers: |
+        - name: azdo
+          transport: stdio
+          command: npx
+          args: ["-y", "@azure-devops/mcp", "${{ parameters.azdoOrgName }}", "--authentication", "envvar", "-d", "pipelines"]
+          allowedTools:
+            - pipelines_get_build_definitions
+            - pipelines_get_builds
+            - pipelines_get_run
+            - pipelines_get_build_log_by_id
+          env:
+            ADO_MCP_AUTH_TOKEN: $(System.AccessToken)
+      maxToolRounds: "20"
+      temperature: "0.3"
+
+  - script: |
+      python3 scripts/apply-optimizer-output.py
+    displayName: Apply optimizer output - create proposal branch
+    env:
+      RESPONSE_FILE: $(aiOptimize.responseFile)
+      BUILD_BUILDID: $(Build.BuildId)
+
+  - script: |
+      python3 scripts/assemble-optimizer-publish-prompt.py
+    displayName: Assemble publish prompt
+    env:
+      BRANCH_NAME: $(optimizerBranchName)
+      REPOSITORY_NAME: $(Build.Repository.Name)
+      REPOSITORY_ID: $(Build.Repository.ID)
+      BUILD_ID: $(Build.BuildId)
+      PROJECT_NAME: $(System.TeamProject)
+      BRANCH_SUMMARY: $(branchSummary)
+      REPORT_FILE: $(reportFile)
+
+  - task: AIAgentInference@1
+    name: aiPublishOptimizer
+    displayName: AI Agent - Create PR and publish wiki report
+    inputs:
+      connectedServiceName: ${{ parameters.genericServiceConnection }}
+      model: ${{ parameters.modelDeploymentName }}
+      promptFile: /tmp/optimizer-publish-assembled.txt
+      systemPrompt: |
+        You are an autonomous CI operations agent. Execute ALL steps in the prompt in order without asking for permission or confirmation.
+      mcpServers: |
+        - name: azdo
+          transport: stdio
+          command: npx
+          args: ["-y", "@azure-devops/mcp", "${{ parameters.azdoOrgName }}", "--authentication", "envvar", "-d", "repositories", "wikis"]
+          allowedTools:
+            - repo_create_pull_request
+            - wiki_list_wikis
+            - wiki_create_or_update_page
+          env:
+            ADO_MCP_AUTH_TOKEN: $(System.AccessToken)
+      maxToolRounds: "10"
+      temperature: "0.2"
+
+  - script: |
+      echo "=== Workflow Optimizer Pipeline Complete ==="
+      echo "Branch: $OPTIMIZER_BRANCH"
+      echo "MCP tool calls: $OPTIMIZER_TOOL_CALLS"
+    displayName: Display result
+    condition: always()
+    env:
+      OPTIMIZER_BRANCH: $(optimizerBranchName)
+      OPTIMIZER_TOOL_CALLS: $(aiPublishOptimizer.toolCallCount)

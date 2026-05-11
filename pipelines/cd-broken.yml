@@ -1,0 +1,68 @@
+trigger: none
+
+resources:
+  pipelines:
+    - pipeline: ci-broken
+      source: CI-Broken
+      trigger: true
+
+parameters:
+  - name: armServiceConnection
+    displayName: ARM Service Connection
+    type: string
+    default: sc-dotnetapp-wif
+
+  - name: containerAppName
+    displayName: Container App Name
+    type: string
+    default: ca-dotnetapp
+
+  - name: resourceGroupName
+    displayName: Resource Group Name
+    type: string
+    default: rg-dotnetapp
+
+  - name: acrName
+    displayName: Azure Container Registry Name
+    type: string
+    default: acrdotnetappdd29069d
+
+pool:
+  vmImage: ubuntu-latest
+
+steps:
+  - task: AzureCLI@2
+    displayName: Deploy broken image to Container App
+    inputs:
+      azureSubscription: ${{ parameters.armServiceConnection }}
+      scriptType: bash
+      scriptLocation: inlineScript
+      inlineScript: |
+        az containerapp update \
+          --name "${{ parameters.containerAppName }}" \
+          --resource-group "${{ parameters.resourceGroupName }}" \
+          --image "${{ parameters.acrName }}.azurecr.io/dotnetapp:broken"
+
+        echo "Broken image deployed. Waiting 15s for app to restart..."
+        sleep 15
+
+  - task: AzureCLI@2
+    displayName: Generate error traffic to trigger App Insights exceptions
+    inputs:
+      azureSubscription: ${{ parameters.armServiceConnection }}
+      scriptType: bash
+      scriptLocation: inlineScript
+      inlineScript: |
+        FQDN=$(az containerapp show \
+          --name "${{ parameters.containerAppName }}" \
+          --resource-group "${{ parameters.resourceGroupName }}" \
+          --query properties.configuration.ingress.fqdn -o tsv)
+
+        echo "App FQDN: ${FQDN}"
+        echo "Generating error traffic (30 requests to /api/data)..."
+        for i in $(seq 1 30); do
+          STATUS=$(curl -s -o /dev/null -w "%{http_code}" "https://${FQDN}/api/data" || echo "000")
+          echo "Request ${i}: HTTP ${STATUS}"
+          sleep 2
+        done
+        echo "Traffic generation complete. Errors should appear in App Insights within 2-5 minutes."

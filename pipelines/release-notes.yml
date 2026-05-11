@@ -1,0 +1,134 @@
+trigger: none
+
+parameters:
+  - name: armServiceConnection
+    displayName: ARM Service Connection
+    type: string
+    default: sc-dotnetapp-wif
+
+  - name: genericServiceConnection
+    displayName: Generic Service Connection (OpenAI)
+    type: string
+    default: sc-dotnetapp-openai
+
+  - name: modelDeploymentName
+    displayName: Model Deployment Name
+    type: string
+    default: gpt-4o
+
+  - name: azdoOrgName
+    displayName: Azure DevOps Organization Name
+    type: string
+    default: your-organization
+
+pool:
+  vmImage: ubuntu-latest
+
+steps:
+  - checkout: self
+    fetchDepth: 0
+    persistCredentials: true
+
+  - bash: |
+      LAST_TAG=$(git describe --tags --abbrev=0 2>/dev/null || git rev-list --max-parents=0 HEAD)
+      echo "Last release tag/commit: $LAST_TAG"
+
+      git log "${LAST_TAG}..HEAD" --pretty=format:"%H|%s|%an|%ad" --date=short > /tmp/commits.txt 2>/dev/null || true
+      git diff --name-only "${LAST_TAG}..HEAD" > /tmp/changed-files.txt 2>/dev/null || true
+
+      COMMIT_COUNT=$(wc -l < /tmp/commits.txt | tr -d ' ')
+      echo "Commits since ${LAST_TAG}: ${COMMIT_COUNT}"
+      echo "##vso[task.setvariable variable=lastTag]${LAST_TAG}"
+
+      if [[ "$COMMIT_COUNT" -eq 0 ]]; then
+        echo "##vso[task.logissue type=warning]No commits since ${LAST_TAG} — nothing to release"
+        echo "##vso[task.setvariable variable=hasCommits]false"
+      else
+        echo "##vso[task.setvariable variable=hasCommits]true"
+      fi
+    displayName: Collect commits since last release
+
+  - script: |
+      python3 scripts/assemble-release-notes-prompt.py
+    displayName: Assemble categorization prompt
+    condition: eq(variables['hasCommits'], 'true')
+    env:
+      LAST_TAG: $(lastTag)
+      REPOSITORY_NAME: $(Build.Repository.Name)
+      BUILD_ID: $(Build.BuildId)
+
+  - task: AIAgentInference@1
+    name: aiCategorize
+    displayName: AI Agent - Categorize commits and generate release notes (JSON)
+    condition: eq(variables['hasCommits'], 'true')
+    inputs:
+      connectedServiceName: ${{ parameters.genericServiceConnection }}
+      model: ${{ parameters.modelDeploymentName }}
+      promptFile: /tmp/release-notes-assembled.txt
+      systemPrompt: |
+        You are a release engineer. Analyze the commit history and produce structured release notes. Output ONLY a JSON object wrapped in ```json code blocks with the exact structure shown in the prompt. No other text.
+      maxToolRounds: "1"
+      temperature: "0.3"
+
+  - script: |
+      python3 scripts/publish-release-tag.py
+    displayName: Push git tag and write release notes
+    condition: eq(variables['hasCommits'], 'true')
+    env:
+      RESPONSE_FILE: $(aiCategorize.responseFile)
+      LAST_TAG: $(lastTag)
+      BUILD_BUILDID: $(Build.BuildId)
+
+  - script: |
+      python3 scripts/assemble-wiki-publish-prompt.py
+    displayName: Assemble wiki publish prompt
+    condition: eq(variables['hasCommits'], 'true')
+    env:
+      PROMPT_TEMPLATE: prompts/release-notes-publish.md
+      OUTPUT_FILE: /tmp/wiki-publish-assembled.txt
+      PAGE_TITLE: Releases/$(releaseVersion)
+      MARKDOWN_FILE: $(notesFile)
+      PROJECT_NAME: $(System.TeamProject)
+      VERSION: $(releaseVersion)
+
+  - task: AIAgentInference@1
+    name: aiPublishWiki
+    displayName: AI Agent - Publish release notes to wiki
+    condition: eq(variables['hasCommits'], 'true')
+    inputs:
+      connectedServiceName: ${{ parameters.genericServiceConnection }}
+      model: ${{ parameters.modelDeploymentName }}
+      promptFile: /tmp/wiki-publish-assembled.txt
+      systemPrompt: |
+        You are an autonomous CI operations agent. Execute ALL steps in the prompt in order without asking for permission or confirmation.
+      mcpServers: |
+        - name: azdo
+          transport: stdio
+          command: npx
+          args: ["-y", "@azure-devops/mcp", "${{ parameters.azdoOrgName }}", "--authentication", "envvar", "-d", "wikis"]
+          allowedTools:
+            - wiki_list_wikis
+            - wiki_create_or_update_page
+          env:
+            ADO_MCP_AUTH_TOKEN: $(System.AccessToken)
+      maxToolRounds: "5"
+      temperature: "0.2"
+
+  - script: |
+      if [[ "$HAS_COMMITS" == "true" ]]; then
+        echo "=== Release Notes Pipeline Complete ==="
+        echo "Version:   $RELEASE_VERSION"
+        echo "Bump type: $RELEASE_BUMP_TYPE"
+        echo "Summary:   $RELEASE_SUMMARY"
+        echo "Wiki tool calls: $WIKI_TOOL_CALLS"
+      else
+        echo "=== No commits since last tag — release skipped ==="
+      fi
+    displayName: Display result
+    condition: always()
+    env:
+      HAS_COMMITS: $(hasCommits)
+      RELEASE_VERSION: $(releaseVersion)
+      RELEASE_BUMP_TYPE: $(releaseBumpType)
+      RELEASE_SUMMARY: $(releaseSummary)
+      WIKI_TOOL_CALLS: $(aiPublishWiki.toolCallCount)
